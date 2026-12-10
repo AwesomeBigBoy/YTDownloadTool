@@ -17,15 +17,16 @@
       2. no published vulnerability affects it (GitHub's advisory database);
       3. its SHA2-256SUMS is signed by yt-dlp's release key (build/yt-dlp-signing-key.asc,
          fingerprint pinned below) and its yt-dlp_win.zip line equals GitHub's own digest;
-      4. build/fetch-external-deps.ps1 runs as release.yml runs it (download, SHA-256,
-         `yt-dlp --version` equal to the pin);
-      5. a smoke test runs that yt-dlp the way the app does (its arguments, a PATH without a
-         JavaScript runtime) under endpoint security: two videos parse with video and audio
-         formats, one of them up to 1080p or more, and a short video downloads and merges into
-         an mp4 with both streams. Meanwhile it may connect only to YouTube/Google names
-         ($AllowedHosts) and start only ffmpeg/ffprobe; afterwards every file it came with must
-         still be there, unchanged (nothing quarantined, nothing rewritten);
-      6. dotnet test -c Release passes.
+      4. this PC's endpoint security sees the zip and every file in it written here (never
+         run) and leaves them all in place, unchanged;
+      5. in a disposable Windows Sandbox, never on this PC: build/fetch-external-deps.ps1 runs
+         as release.yml runs it (download, SHA-256, `yt-dlp --version` equal to the pin), then
+         a smoke test runs that yt-dlp the way the app does (its arguments, a PATH without a
+         JavaScript runtime): two videos parse with video and audio formats, one of them up to
+         1080p or more, and a short video downloads and merges into an mp4 with both streams.
+         Meanwhile it may connect only to YouTube/Google names ($AllowedHosts) and start only
+         ffmpeg/ffprobe; afterwards every file it came with must still be there, unchanged;
+      6. dotnet test -c Release passes (it does not involve the candidate).
 
     Then it commits build/external-deps.json alone, tags the next patch version with the notes
     in build/ytdlp-update-notes.zh-TW.txt, pushes branch and tag together, waits for
@@ -85,8 +86,18 @@ param(
     [string] $At = '12:00',
 
     [Parameter(ParameterSetName = 'Unregister', Mandatory = $true)]
-    [switch] $UnregisterTask
+    [switch] $UnregisterTask,
+
+    # Internal: what runs inside the Windows Sandbox (Invoke-InSandbox writes the job file).
+    [Parameter(ParameterSetName = 'Sandbox', Mandatory = $true)]
+    [string] $SandboxJob
 )
+
+# In the sandbox, before anything says 'Stop': its Windows runs en-US but carries only this PC's
+# (zh-TW) strings for the archive module, and once 'Stop' is in effect that missing
+# en-US\ArchiveResources.psd1 fails the whole module, Expand-Archive included, which
+# fetch-external-deps.ps1 needs. Loaded now, it falls back to its built-in strings.
+if ($PSCmdlet.ParameterSetName -eq 'Sandbox') { Import-Module Microsoft.PowerShell.Archive -ErrorAction SilentlyContinue }
 
 Set-StrictMode -Version 1
 $ErrorActionPreference = 'Stop'
@@ -118,6 +129,7 @@ $script:Tag = $null
 $script:Pushed = $false
 $script:Warnings = New-Object System.Collections.Generic.List[string]
 $script:Net = $null
+$script:RunId = Get-Date -Format 'yyyyMMdd-HHmmss'
 
 # ── plumbing ───────────────────────────────────────────────────────────────────────
 
@@ -529,6 +541,182 @@ function Format-Window([int] $Hours) {
     "$Hours 小時"
 }
 
+# ── this PC's endpoint security, and the Windows Sandbox ───────────────────────────
+
+# The PC's endpoint security looks at the new yt-dlp without anything running it: the zip and
+# every file in it are written here (scanned on write) and must all still be there, unchanged,
+# a while later. Nothing on this PC ever runs the candidate; the sandbox does.
+function Assert-HostScan([string] $Url, [string] $Sha) {
+    $dir = Join-Path $script:Work 'scan'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $zip = Join-Path $dir 'yt-dlp_win.zip'
+    Save-File $Url $zip
+    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $Sha.ToUpperInvariant()) {
+        throw 'the downloaded yt-dlp_win.zip does not match its signed SHA-256'
+    }
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $expected = @{}
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        foreach ($entry in $archive.Entries) {
+            if (-not $entry.Name) { continue }   # a folder
+            $hasher = [Security.Cryptography.SHA256]::Create()
+            $stream = $entry.Open()
+            try { $expected[$entry.FullName.Replace('/', '\')] = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '') }
+            finally { $stream.Dispose(); $hasher.Dispose() }
+        }
+    }
+    finally { $archive.Dispose() }
+    $target = Join-Path $dir 'yt-dlp'
+    # Refuses entries that would land outside $target.
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $target)
+    Start-Sleep -Seconds 15
+    $missing = @(); $changed = @()
+    if (-not (Test-Path -LiteralPath $zip)) { $missing += 'yt-dlp_win.zip' }
+    foreach ($name in $expected.Keys) {
+        $path = Join-Path $target $name
+        if (-not (Test-Path -LiteralPath $path)) { $missing += $name }
+        elseif ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected[$name]) { $changed += $name }
+    }
+    if ($missing.Count -or $changed.Count) {
+        throw "this PC's endpoint security removed or changed files of the new yt-dlp: missing [$($missing -join ', ')], changed [$($changed -join ', ')]"
+    }
+    Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
+    "$($expected.Count) files of yt-dlp_win.zip written here and left alone by endpoint security; nothing ran them"
+}
+
+# The DNS servers this PC uses: Windows Sandbox's own DNS proxy (its gateway) does not answer
+# here, so the sandbox is pointed at the same resolvers instead (read at run time, never stored).
+function Get-HostDnsServers {
+    $route = Find-NetRoute -RemoteIPAddress '142.250.0.1' -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceIndex } | Select-Object -First 1
+    if (-not $route) { return @() }
+    @((Get-DnsClientServerAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses |
+        Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}$' })
+}
+
+# Runs build/fetch-external-deps.ps1 (as release.yml does) and the watched smoke test inside a
+# disposable Windows Sandbox: the candidate yt-dlp never runs where this PC's files and git
+# credentials are. The sandbox reads a copy of this script and the pin from a read-only folder
+# and writes its verdict to another; that verdict is data from where the candidate ran, so it is
+# parsed strictly and only "every check passed" is accepted.
+function Invoke-InSandbox([string] $Version, [string] $FetchScript, [string] $DepsJson) {
+    $wsbCmd = Get-Command wsb.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $wsbCmd) {
+        throw 'Windows Sandbox (wsb.exe) is not available here; a new yt-dlp is never run outside it, so nothing is published'
+    }
+    $wsb = $wsbCmd.Source
+    # Not under AppData: the Windows Sandbox app cannot share folders from there ("file not found").
+    $share = Join-Path $env:USERPROFILE "YtDlpToolSandbox\run-$($script:RunId)"
+    $in = Join-Path $share 'in'
+    $out = Join-Path $share 'out'
+    New-Item -ItemType Directory -Force -Path $in, $out | Out-Null
+    Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $in 'update-ytdlp.ps1')
+    Copy-Item -LiteralPath $FetchScript -Destination (Join-Path $in 'fetch-external-deps.ps1')
+    Copy-Item -LiteralPath $DepsJson -Destination (Join-Path $in 'external-deps.json')
+    $job = @{ Version = $Version; DnsServers = @(Get-HostDnsServers); In = 'C:\YtIn'; Out = 'C:\YtOut' }
+    [IO.File]::WriteAllText((Join-Path $in 'job.json'), (ConvertTo-Json $job), $Utf8)
+
+    $esc = { param($s) [Security.SecurityElement]::Escape($s) }
+    # Nothing shared but the two folders: no clipboard, printer, microphone, camera or GPU.
+    $config = '<Configuration><VGpu>Disable</VGpu><Networking>Enable</Networking>' +
+        '<ClipboardRedirection>Disable</ClipboardRedirection><PrinterRedirection>Disable</PrinterRedirection>' +
+        '<AudioInput>Disable</AudioInput><VideoInput>Disable</VideoInput><MemoryInMB>4096</MemoryInMB><MappedFolders>' +
+        "<MappedFolder><HostFolder>$(& $esc $in)</HostFolder><SandboxFolder>C:\YtIn</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>" +
+        "<MappedFolder><HostFolder>$(& $esc $out)</HostFolder><SandboxFolder>C:\YtOut</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder>" +
+        '</MappedFolders></Configuration>'
+    $started = Invoke-Tool $wsb @('start', '--config', $config, '--raw') -TimeoutSec 300 -AllowFailure
+    $id = $null
+    try { $id = [string](($started.StdOut | ConvertFrom-Json).Id) } catch { }
+    if ($started.ExitCode -ne 0 -or $id -notmatch '^[0-9a-fA-F-]{36}$') {
+        Remove-Item -Recurse -Force -LiteralPath $share -ErrorAction SilentlyContinue
+        throw "Windows Sandbox did not start: $(Get-Tail ($started.StdOut + "`n" + $started.StdErr) 3)"
+    }
+    Write-Log "  sandbox $id started"
+    try {
+        # RemoteSigned inside the sandbox only, for the copy of this script; never on this PC.
+        $command = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File C:\YtIn\update-ytdlp.ps1 -SandboxJob C:\YtIn\job.json'
+        $ran = Invoke-Tool $wsb @('exec', '--id', $id, '-c', $command, '-r', 'System', '--raw') -TimeoutSec 2400 -AllowFailure
+        $log = Join-Path $out 'sandbox.log'
+        if (Test-Path -LiteralPath $log) {
+            foreach ($line in @([IO.File]::ReadAllLines($log, $Utf8) | Select-Object -Last 400)) {
+                Write-Log ("  [sandbox] " + ($line -replace '[\x00-\x08\x0B\x0C\x0E-\x1F]', '?'))
+            }
+        }
+        $verdictFile = Join-Path $out 'result.json'
+        if (-not (Test-Path -LiteralPath $verdictFile)) {
+            throw "the sandbox left no verdict (wsb exit $($ran.ExitCode): $(Get-Tail ($ran.StdOut + "`n" + $ran.StdErr) 3))"
+        }
+        $verdict = [IO.File]::ReadAllText($verdictFile, $Utf8) | ConvertFrom-Json
+        if ($verdict.ok -isnot [bool] -or -not $verdict.ok) {
+            $why = ([string]$verdict.error)
+            if ($why.Length -gt 600) { $why = $why.Substring(0, 600) }
+            throw "in the sandbox: $why"
+        }
+        $domains = @($verdict.domains | ForEach-Object { [string]$_ })
+        if ($domains.Count -eq 0 -or @($domains | Where-Object { $_ -notmatch $AllowedHosts }).Count -gt 0) {
+            throw "the sandbox's verdict does not hold together (domains: $($domains -join ', '))"
+        }
+        New-Object psobject -Property @{ Smoke = [string]$verdict.smoke; Domains = $domains; Files = [string]$verdict.files }
+    }
+    finally {
+        Invoke-Tool $wsb @('stop', '--id', $id, '--raw') -TimeoutSec 300 -AllowFailure | Out-Null
+        Write-Log "  sandbox $id stopped"
+        Remove-Item -Recurse -Force -LiteralPath $share -ErrorAction SilentlyContinue
+    }
+}
+
+# Inside the sandbox: its own DNS proxy does not answer, so use the host's resolvers.
+function Set-SandboxDns([string[]] $Servers) {
+    $servers = @($Servers | Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}$' })
+    if ($servers.Count -gt 0) {
+        foreach ($adapter in @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })) {
+            Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses $servers
+        }
+        Clear-DnsClientCache
+    }
+    for ($i = 0; $i -lt 30; $i++) {
+        try { Resolve-DnsName -Name 'www.youtube.com' -Type A -ErrorAction Stop | Out-Null; return }
+        catch { Start-Sleep -Seconds 2 }
+    }
+    throw 'the sandbox cannot resolve www.youtube.com'
+}
+
+# Inside the sandbox, as SYSTEM of a throwaway Windows: everything that runs the candidate.
+function Invoke-SandboxJob([string] $JobFile) {
+    $job = [IO.File]::ReadAllText($JobFile, $Utf8) | ConvertFrom-Json
+    $script:LogFile = Join-Path $job.Out 'sandbox.log'
+    $script:Work = 'C:\YtWork'
+    $verdict = @{ ok = $false; error = '' }
+    try {
+        New-Item -ItemType Directory -Force -Path $script:Work | Out-Null
+        Write-Log "inside the sandbox as $([Security.Principal.WindowsIdentity]::GetCurrent().Name), checking yt-dlp $($job.Version)"
+        Set-SandboxDns @($job.DnsServers)
+        # Loaded at the top of the script (see there); fetch-external-deps.ps1 needs it.
+        if (-not (Get-Module Microsoft.PowerShell.Archive)) { throw 'the sandbox cannot load Microsoft.PowerShell.Archive (Expand-Archive)' }
+        Write-Log 'fetch-external-deps.ps1'
+        $deps = Join-Path $script:Work 'deps'
+        & (Join-Path $job.In 'fetch-external-deps.ps1') -OutputDir $deps -ManifestPath (Join-Path $job.In 'external-deps.json') *>&1 |
+            ForEach-Object { Write-Log "  $_" }
+        Write-Log 'smoke test'
+        $bin = Join-Path $deps 'bin'
+        $before = Get-FileHashes $bin
+        $smoke = Invoke-SmokeTest $bin ([string]$job.Version)
+        Write-Log "  $smoke"
+        foreach ($w in $script:Warnings) { Write-Log "  yt-dlp $w" }
+        $intact = Assert-FilesIntact $before $bin
+        $domains = @(Assert-NetBehaviour $script:Net $bin)
+        if ($domains.Count -eq 0) { throw 'no connection of yt-dlp was seen while it parsed and downloaded: the network check did not work' }
+        Write-Log "  connected only to $($domains -join ', '); started nothing but ffmpeg/ffprobe; $intact intact afterwards"
+        $verdict = @{ ok = $true; smoke = $smoke; domains = $domains; files = $intact }
+    }
+    catch {
+        Write-Log "FAILED: $($_.Exception.Message)"
+        $verdict = @{ ok = $false; error = $_.Exception.Message }
+    }
+    [IO.File]::WriteAllText((Join-Path $job.Out 'result.json'), (ConvertTo-Json $verdict -Depth 4), $Utf8)
+    if ($verdict.ok) { 0 } else { 1 }
+}
+
 # Runs the new yt-dlp the way ProcessSandbox does: PATH is its own folder and System32 only,
 # so no JavaScript runtime is found, with the arguments YtDlpRunner passes.
 function Invoke-SmokeTest([string] $BinDir, [string] $Version) {
@@ -740,24 +928,20 @@ function Invoke-WeeklyUpdate {
     $written = ($text | ConvertFrom-Json).'yt-dlp'
     if ($written.version -ne $new -or $written.url -ne $url -or $written.sha256 -ne $sha) { throw "external-deps.json did not take the new values" }
 
-    # 3. Exactly what release.yml runs.
-    Write-Log "fetch-external-deps.ps1"
-    $deps = Join-Path $script:Work 'deps'
-    & (Join-Path $wt 'build\fetch-external-deps.ps1') -OutputDir $deps -ManifestPath $depsPath *>&1 |
-        ForEach-Object { Write-Log "  $_" }
+    # 3. This PC's endpoint security looks at the new yt-dlp; nothing here runs it.
+    Write-Log "endpoint security on this PC (the files are written, never run)"
+    $scanned = Assert-HostScan $url $sha
+    Write-Log "  $scanned"
 
-    # 4. The new yt-dlp as the app runs it, under endpoint security, watching what it connects
-    #    to and what it starts.
-    Write-Log "smoke test"
-    $bin = Join-Path $deps 'bin'
-    $before = Get-FileHashes $bin
-    $smoke = Invoke-SmokeTest $bin $new
-    Write-Log "  $smoke"
-    foreach ($w in $script:Warnings) { Write-Log "  yt-dlp $w" }
-    $intact = Assert-FilesIntact $before $bin
-    $domains = @(Assert-NetBehaviour $script:Net $bin)
-    if ($domains.Count -eq 0) { throw "no connection of yt-dlp was seen while it parsed and downloaded: the network check did not work" }
-    Write-Log "  connected only to $($domains -join ', '); started nothing but ffmpeg/ffprobe; $intact intact afterwards"
+    # 4. Everything that runs the new yt-dlp happens in a disposable Windows Sandbox, away from
+    #    this PC's files and git credentials: fetch-external-deps.ps1 as release.yml runs it,
+    #    then the smoke test, watched (connections, programs started, files intact).
+    Write-Log "Windows Sandbox: fetch-external-deps.ps1 and the watched smoke test"
+    $box = Invoke-InSandbox $new (Join-Path $wt 'build\fetch-external-deps.ps1') $depsPath
+    $smoke = $box.Smoke
+    $domains = @($box.Domains)
+    $intact = $box.Files
+    Write-Log "  sandbox verdict: passed; connected only to $($domains -join ', ')"
 
     # 5. The test suite.
     Write-Log "dotnet test -c Release"
@@ -801,11 +985,13 @@ function Invoke-WeeklyUpdate {
         "- No published vulnerability (GitHub advisory database, pip yt-dlp@$new).",
         $(if ($window -gt 0) { "- Out $([int](Get-AgeHours $candidate.published_at)) h; not replaced by yt-dlp within $window h." }
           else { '- Taken without the vetting wait (-VettingHours 0).' }),
-        '- fetch-external-deps.ps1: download, SHA-256 and yt-dlp --version.',
-        "- Smoke test with the app's arguments and no JavaScript runtime:",
+        "- This PC's endpoint security: $scanned.",
+        '- In a disposable Windows Sandbox (the candidate never ran on this PC):',
+        '  fetch-external-deps.ps1 (download, SHA-256, yt-dlp --version), then a',
+        "  smoke test with the app's arguments and no JavaScript runtime:",
         "  $smoke.",
-        "- While tested it connected only to $($domains -join ', '), started nothing",
-        "  but ffmpeg/ffprobe, and its $intact were intact afterwards.",
+        "  It connected only to $($domains -join ', '), started nothing but",
+        "  ffmpeg/ffprobe, and its $intact were intact afterwards.",
         "- dotnet test -c Release: $passed passed.",
         '',
         'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>'
@@ -813,7 +999,8 @@ function Invoke-WeeklyUpdate {
     # What the users' release notes say was checked.
     $checks = @('- 是 yt-dlp 官方發布的檔案（已核對官方的數位簽章）。', '- 沒有已公開的資安漏洞（GitHub 資安通報資料庫）。')
     if ($window -gt 0) { $checks += "- 已發布滿 $(Format-Window $window)，期間沒有被 yt-dlp 官方撤換。" }
-    $checks += '- 實際解析網址與下載影片都正常；測試期間防毒軟體沒有攔截，連線只到 YouTube 與 Google。'
+    $checks += '- 防毒軟體掃描過，沒有攔截。'
+    $checks += '- 在隔離的 Windows 沙箱裡實際解析網址與下載影片都正常，測試期間連線只到 YouTube 與 Google。'
     $template = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ytdlp-update-notes.zh-TW.txt'), $Utf8)
     $notes = $template.Replace('{APP_VERSION}', $appVersion).Replace('{NEW_YTDLP}', $new)
     $notes = $notes.Replace('{OLD_YTDLP}', [string]$pinned.version).Replace('{CHECKS}', ($checks -join "`n"))
@@ -910,6 +1097,7 @@ function Register-WeeklyTask {
 
 # ── entry ──────────────────────────────────────────────────────────────────────────
 
+if ($PSCmdlet.ParameterSetName -eq 'Sandbox') { exit (Invoke-SandboxJob $SandboxJob) }
 if ($PSCmdlet.ParameterSetName -eq 'Register') { Register-WeeklyTask; return }
 if ($PSCmdlet.ParameterSetName -eq 'Unregister') {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
@@ -918,7 +1106,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Unregister') {
 }
 
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
-$runId = Get-Date -Format 'yyyyMMdd-HHmmss'
+$runId = $script:RunId
 $script:LogFile = Join-Path $LogDir "update-ytdlp-$runId.log"
 Get-ChildItem $LogDir -Filter 'update-ytdlp-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -Skip 40 |
     Remove-Item -Force -ErrorAction SilentlyContinue

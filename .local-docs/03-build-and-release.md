@@ -138,10 +138,20 @@ What one run does, stopping (and notifying) at the first failure:
    at every tag 2024.12.06–2026.12.06) and that its `yt-dlp_win.zip` line equals
    GitHub's digest. A different signing key stops the update: check by hand.
 4. Updates `external-deps.json` in a temporary git worktree of
-   `origin/feat/initial-implementation` (never the working copy), and runs
-   `fetch-external-deps.ps1` as release.yml does.
-5. Smoke-tests the new yt-dlp as the app runs it (YtDlpRunner's arguments, PATH
-   without a JS runtime), under the PC's endpoint security: `jNQXAC9IVRw` and
+   `origin/feat/initial-implementation` (never the working copy). This PC's
+   endpoint security then sees the new yt-dlp without anything running it:
+   `yt-dlp_win.zip` and its 143 files are written here (scanned on write) and must
+   all still be there, unchanged, 15 s later.
+5. Everything that runs the new yt-dlp happens in a disposable **Windows Sandbox**
+   (`wsb.exe`; started headless, stopped and discarded after the run), never on
+   the PC that holds the push credentials. The sandbox gets two folders: a
+   read-only one with a copy of this script, `fetch-external-deps.ps1` and the new
+   pin, and a writable one for its log and verdict; clipboard, printer, microphone,
+   camera and GPU are not shared. Inside, as SYSTEM, the copy (run with
+   `-ExecutionPolicy RemoteSigned`, which concerns only the sandbox's Windows) runs
+   `fetch-external-deps.ps1` as release.yml does (download, SHA-256,
+   `yt-dlp --version`), then smoke-tests the new yt-dlp as the app runs it
+   (YtDlpRunner's arguments, PATH without a JS runtime): `jNQXAC9IVRw` and
    `aqz-KE-bpKQ` parse with video and audio, the latter up to ≥1080p;
    `jNQXAC9IVRw` downloads in 影片 mode and ffprobe sees video + audio, 15–25 s.
    While it runs, every 100 ms the script reads which addresses yt-dlp's TCP
@@ -160,8 +170,21 @@ What one run does, stopping (and notifying) at the first failure:
    quarantined, or one yt-dlp rewrote, stops it. First run, 2026.12.06: only
    youtube.com and googlevideo.com, ffmpeg and conhost, 146 files intact. The checks
    were also fed bad behaviour (example.com, cmd.exe starting ping, a changed and a
-   removed file, yt-dlp 2023.07.05's 10 advisories) and refused each.
-6. Runs `dotnet test -c Release`.
+   removed file, yt-dlp 2023.07.05's 10 advisories) and refused each, on this PC
+   and again inside a sandbox. The verdict comes from where the candidate ran, so
+   the host takes it as data: only `ok: true` with every domain inside
+   `$AllowedHosts` passes; anything else, or no verdict, stops the update (a
+   failing sandbox run was seen to stop it). Setup quirks, all handled in the
+   script: the Sandbox app cannot share folders under AppData ("file not found"),
+   so the shared folders are `%USERPROFILE%\YtDlpToolSandbox\run-*`, deleted after
+   the run; where the sandbox's own DNS proxy does not answer, it is pointed at
+   this PC's resolvers (read at run time, never stored); its Windows lacks the
+   archive module's en-US strings, which fails the module under `Stop`, so the
+   script loads it before setting `Stop`. Defender inside the sandbox mirrors this
+   PC's and may be off, hence the endpoint-security look in step 4. A whole run,
+   sandbox included, takes about 3 minutes; it also ran as the scheduled task
+   (unelevated) on 2026-12-10.
+6. Runs `dotnet test -c Release` (it does not involve the candidate).
 7. Commits only `build/external-deps.json`, tags the next patch version with
    `build/ytdlp-update-notes.zh-TW.txt` (the users' notes list the checks passed),
    pushes branch and tag `--atomic`, waits for release.yml and checks 11 assets,
@@ -170,8 +193,10 @@ What one run does, stopping (and notifying) at the first failure:
 What these checks cannot see: code in a release that waits (for a date, a later
 run, a particular video) before doing harm, or that exfiltrates through an allowed
 Google host. The 72 h vetting, the advisory database and yt-dlp's own signing key
-are what stand against that; the smoke test runs on the maintainer's PC, which
-holds the push credentials.
+are what stand against that. The sandbox contains such code (it never runs where
+the push credentials are), but the monitoring runs in the same sandbox as the
+candidate, so code aimed at this very script could forge the verdict: the sandbox
+is the containment, the verdict a best effort.
 
 Logs: `%LOCALAPPDATA%\YtDlpToolMaintenance\logs` (one per run, plus the test
 output), outcome in `last-run.json` there; a Windows notification on a release or
