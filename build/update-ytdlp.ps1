@@ -10,16 +10,22 @@
     ytDlpVersion with the installed one), so this script cuts one. It publishes nothing it has
     not checked, in this order:
 
-      1. the newest stable yt-dlp release that is at least -MinAgeHours old (a hotfix for a
-         broken release usually follows within a day or two) and newer than the pinned one;
-      2. its SHA2-256SUMS is signed by yt-dlp's release key (build/yt-dlp-signing-key.asc,
+      1. the newest stable yt-dlp release that has been out -VettingHours (72) without yt-dlp
+         replacing it, and is newer than the pinned one: a release pulled or hot-fixed in its
+         first days, broken or caught being malicious, never qualifies (24 h when the pinned
+         one has a published vulnerability);
+      2. no published vulnerability affects it (GitHub's advisory database);
+      3. its SHA2-256SUMS is signed by yt-dlp's release key (build/yt-dlp-signing-key.asc,
          fingerprint pinned below) and its yt-dlp_win.zip line equals GitHub's own digest;
-      3. build/fetch-external-deps.ps1 runs as release.yml runs it (download, SHA-256,
+      4. build/fetch-external-deps.ps1 runs as release.yml runs it (download, SHA-256,
          `yt-dlp --version` equal to the pin);
-      4. a smoke test runs that yt-dlp the way the app does (its arguments, a PATH without a
-         JavaScript runtime): two videos parse with video and audio formats, one of them up to
-         1080p or more, and a short video downloads and merges into an mp4 with both streams;
-      5. dotnet test -c Release passes.
+      5. a smoke test runs that yt-dlp the way the app does (its arguments, a PATH without a
+         JavaScript runtime) under endpoint security: two videos parse with video and audio
+         formats, one of them up to 1080p or more, and a short video downloads and merges into
+         an mp4 with both streams. Meanwhile it may connect only to YouTube/Google names
+         ($AllowedHosts) and start only ffmpeg/ffprobe; afterwards every file it came with must
+         still be there, unchanged (nothing quarantined, nothing rewritten);
+      6. dotnet test -c Release passes.
 
     Then it commits build/external-deps.json alone, tags the next patch version with the notes
     in build/ytdlp-update-notes.zh-TW.txt, pushes branch and tag together, waits for
@@ -41,18 +47,29 @@
     Every check, then shows the commit and the tag it would push; pushes nothing.
 
 .EXAMPLE
+    powershell -NoProfile -File build\update-ytdlp.ps1 -CheckVersion 2026.12.06
+    Every check on that yt-dlp version, whatever is pinned; commits and pushes nothing.
+
+.EXAMPLE
     powershell -NoProfile -File build\update-ytdlp.ps1 -RegisterTask
-    Runs this script every Monday at 12:00 as the current user (Task Scheduler).
+    Runs this script every Tuesday at 12:00 as the current user (Task Scheduler).
 #>
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
     [Parameter(ParameterSetName = 'Run')]
     [switch] $DryRun,
 
-    # A younger release may still get a quick hotfix; a later run takes it.
+    # A release qualifies once it has been out this long without yt-dlp replacing it: one
+    # pulled or hot-fixed in its first days (broken, or caught being malicious) never does.
+    # 0 takes the newest at once; every other check still applies.
     [Parameter(ParameterSetName = 'Run')]
     [ValidateRange(0, 720)]
-    [int] $MinAgeHours = 24,
+    [int] $VettingHours = 72,
+
+    # Runs every check on this yt-dlp version and stops before committing: nothing is pushed.
+    [Parameter(ParameterSetName = 'Run')]
+    [ValidatePattern('^\d{4}\.\d{2}\.\d{2}(\.\d+)?$')]
+    [string] $CheckVersion,
 
     [Parameter(ParameterSetName = 'Run')]
     [string] $Branch = 'feat/initial-implementation',
@@ -61,7 +78,7 @@ param(
     [switch] $RegisterTask,
 
     [Parameter(ParameterSetName = 'Register')]
-    [System.DayOfWeek] $Day = [System.DayOfWeek]::Monday,
+    [System.DayOfWeek] $Day = [System.DayOfWeek]::Tuesday,
 
     [Parameter(ParameterSetName = 'Register')]
     [ValidatePattern('^\d{1,2}:\d{2}$')]
@@ -84,6 +101,10 @@ $Upstream = 'yt-dlp/yt-dlp'
 $SigningKeyFingerprint = 'AC0CBBE6848D6A873464AF4E57CF65933B5A7581'
 $SmallVideo = 'jNQXAC9IVRw'   # "Me at the zoo": YouTube's first video, 19 s, up to 240p
 $LargeVideo = 'aqz-KE-bpKQ'   # Big Buck Bunny (Blender Foundation), up to 2160p
+# Where the tested yt-dlp may connect: YouTube and the Google hosts its YouTube code uses. A
+# connection anywhere else, or a program other than ffmpeg/ffprobe, stops the update; a host
+# yt-dlp starts to need legitimately is added here after a look.
+$AllowedHosts = '(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com|googlevideo\.com|ytimg\.com|ggpht\.com|youtubei\.googleapis\.com|jnn-pa\.googleapis\.com|www\.google\.com)$'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $StateDir = Join-Path $env:LOCALAPPDATA 'YtDlpToolMaintenance'
 $LogDir = Join-Path $StateDir 'logs'
@@ -96,6 +117,7 @@ $script:LocalTag = $null
 $script:Tag = $null
 $script:Pushed = $false
 $script:Warnings = New-Object System.Collections.Generic.List[string]
+$script:Net = $null
 
 # ── plumbing ───────────────────────────────────────────────────────────────────────
 
@@ -138,6 +160,8 @@ function Invoke-Tool {
         [string] $WorkingDirectory = $RepoRoot,
         [hashtable] $Environment,
         [int] $TimeoutSec = 600,
+        # Called with the process id every 100 ms until it exits.
+        [scriptblock] $WhileRunning,
         [switch] $AllowFailure
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -163,9 +187,13 @@ function Invoke-Tool {
         $p.StandardInput.Close()
         $out = $p.StandardOutput.ReadToEndAsync()
         $err = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-            Start-Process -FilePath 'taskkill.exe' -ArgumentList '/T', '/F', '/PID', $p.Id -NoNewWindow -Wait
-            throw "$name did not finish within $TimeoutSec s ($($psi.Arguments))"
+        $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+        while (-not $p.WaitForExit(100)) {
+            if ($WhileRunning) { & $WhileRunning $p.Id }
+            if ([DateTime]::UtcNow -gt $deadline) {
+                Start-Process -FilePath 'taskkill.exe' -ArgumentList '/T', '/F', '/PID', $p.Id -NoNewWindow -Wait
+                throw "$name did not finish within $TimeoutSec s ($($psi.Arguments))"
+            }
         }
         $p.WaitForExit()
         $result = New-Object psobject -Property @{ ExitCode = $p.ExitCode; StdOut = $out.Result; StdErr = $err.Result }
@@ -282,7 +310,8 @@ function Assert-YtDlpSignature([string] $Sums, [string] $Signature) {
 
 function Get-VideoInfo([string] $YtDlp, [hashtable] $Sandbox, [string[]] $Common, [string] $Id) {
     $r = Invoke-Tool $YtDlp (@('--dump-single-json', '--skip-download', '--no-playlist') + $Common + @('--', "https://www.youtube.com/watch?v=$Id")) `
-        -Environment $Sandbox -TimeoutSec 300 -AllowFailure
+        -Environment $Sandbox -TimeoutSec 300 -WhileRunning $script:WatchNet -AllowFailure
+    Update-DnsNames $script:Net
     Add-Warnings $r.StdErr
     if ($r.ExitCode -ne 0) { throw "yt-dlp could not read ${Id}: $(Get-Tail $r.StdErr 4)" }
     Add-Type -AssemblyName System.Web.Extensions
@@ -296,6 +325,208 @@ function Get-VideoInfo([string] $YtDlp, [hashtable] $Sandbox, [string[]] $Common
     foreach ($f in $video) { $h = [int](Get-Field $f 'height'); if ($h -gt $max) { $max = $h } }
     Write-Log "  ${Id}: $($formats.Count) formats, $($video.Count) with video (up to ${max}p), $($audio.Count) audio only"
     New-Object psobject -Property @{ Id = $Id; Video = $video; Audio = $audio; MaxHeight = $max }
+}
+
+# ── what the tested yt-dlp does ─────────────────────────────────────────────────────
+
+# Remote addresses of the TCP connections given processes own, IPv4 and IPv6, from
+# iphlpapi: quick enough to read every 100 ms while yt-dlp runs.
+function Initialize-TcpOwners {
+    if ('TcpOwners' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Runtime.InteropServices;
+public static class TcpOwners {
+    [DllImport("iphlpapi.dll")]
+    static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool sort, int family, int tableClass, uint reserved);
+    public static List<string> RemoteAddresses(int[] pids) {
+        var found = new List<string>();
+        Read(2, 24, 12, 4, 20, pids, found);    // AF_INET, MIB_TCPROW_OWNER_PID
+        Read(23, 56, 24, 16, 52, pids, found);  // AF_INET6, MIB_TCP6ROW_OWNER_PID
+        return found;
+    }
+    static void Read(int family, int rowSize, int remoteOffset, int remoteLength, int pidOffset, int[] pids, List<string> found) {
+        int size = 0;
+        GetExtendedTcpTable(IntPtr.Zero, ref size, false, family, 5, 0);   // TCP_TABLE_OWNER_PID_ALL
+        if (size <= 0) return;
+        size += 16384;
+        IntPtr buffer = Marshal.AllocHGlobal(size);
+        try {
+            if (GetExtendedTcpTable(buffer, ref size, false, family, 5, 0) != 0) return;
+            int count = Marshal.ReadInt32(buffer);
+            IntPtr row = IntPtr.Add(buffer, 4);
+            for (int i = 0; i < count; i++) {
+                if (Array.IndexOf(pids, Marshal.ReadInt32(row, pidOffset)) >= 0) {
+                    var bytes = new byte[remoteLength];
+                    Marshal.Copy(IntPtr.Add(row, remoteOffset), bytes, 0, remoteLength);
+                    var address = new IPAddress(bytes);
+                    if (!address.Equals(IPAddress.Any) && !address.Equals(IPAddress.IPv6Any)) found.Add(address.ToString());
+                }
+                row = IntPtr.Add(row, rowSize);
+            }
+        } finally { Marshal.FreeHGlobal(buffer); }
+    }
+}
+'@
+}
+
+# Which names resolved to which addresses, from Windows' DNS cache (A and AAAA records).
+function Update-DnsNames($Net) {
+    foreach ($e in @(Get-DnsClientCache -ErrorAction SilentlyContinue)) {
+        if (($e.Type -eq 1 -or $e.Type -eq 28) -and $e.Data) {
+            $ip = [string]$e.Data
+            if (-not $Net.Dns.ContainsKey($ip)) { $Net.Dns[$ip] = @{} }
+            $Net.Dns[$ip][[string]$e.Entry] = $true
+        }
+    }
+}
+
+function New-NetWatch {
+    Initialize-TcpOwners
+    $net = @{ Remote = @{}; Children = @{}; Dns = @{}; Clock = [Diagnostics.Stopwatch]::StartNew(); LastSlow = -10000 }
+    Update-DnsNames $net
+    $net
+}
+
+# Every 100 ms while a tested yt-dlp runs: the connections of it and of the programs it
+# started; once a second, those programs and the DNS cache.
+$script:WatchNet = {
+    param([int] $ProcessId)
+    $net = $script:Net
+    $ids = [int[]](@($ProcessId) + @($net.Children.Keys))
+    foreach ($ip in [TcpOwners]::RemoteAddresses($ids)) { $net.Remote[$ip] = $true }
+    if ($net.Clock.ElapsedMilliseconds - $net.LastSlow -ge 1000) {
+        $net.LastSlow = $net.Clock.ElapsedMilliseconds
+        foreach ($c in @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$ProcessId" -ErrorAction SilentlyContinue)) {
+            # A program that is already ending (ffmpeg -version lasts milliseconds) may have no
+            # readable path any more; its command line, or at least its name, still tells.
+            $path = [string]$c.ExecutablePath
+            if (-not $path -and [string]$c.CommandLine -match '^\s*(?:"([^"]+)"|(\S+))') { $path = "$($Matches[1])$($Matches[2])" }
+            if ($path -and -not [IO.Path]::IsPathRooted($path)) { $path = '' }
+            $seen = $net.Children[[int]$c.ProcessId]
+            if (-not $seen -or (-not $seen.Path -and $path)) {
+                $net.Children[[int]$c.ProcessId] = New-Object psobject -Property @{ Name = [string]$c.Name; Path = $path }
+            }
+        }
+        Update-DnsNames $net
+    }
+}
+
+function ConvertTo-Number([string] $Ip) {
+    $b = ([Net.IPAddress]::Parse($Ip)).GetAddressBytes()
+    [uint64]$b[0] * 16777216 + [uint64]$b[1] * 65536 + [uint64]$b[2] * 256 + [uint64]$b[3]
+}
+
+function ConvertTo-Ranges($Prefixes) {
+    foreach ($p in @($Prefixes)) {
+        if ([string]$p.ipv4Prefix -match '^(\d+\.\d+\.\d+\.\d+)/(\d+)$') {
+            $size = [uint64][math]::Pow(2, 32 - [int]$Matches[2])
+            New-Object psobject -Property @{ Base = (ConvertTo-Number $Matches[1]); Size = $size }
+        }
+    }
+}
+
+function Test-InRanges([uint64] $Number, $Ranges) {
+    foreach ($r in $Ranges) { if ($Number -ge $r.Base -and $Number -lt $r.Base + $r.Size) { return $true } }
+    $false
+}
+
+# Google's own service addresses: goog.json minus the ranges Google Cloud customers rent.
+function Get-GoogleServiceRanges {
+    try {
+        $goog = Invoke-RestMethod -Uri 'https://www.gstatic.com/ipranges/goog.json' -UseBasicParsing -TimeoutSec 60
+        $cloud = Invoke-RestMethod -Uri 'https://www.gstatic.com/ipranges/cloud.json' -UseBasicParsing -TimeoutSec 60
+        return @{ Own = @(ConvertTo-Ranges $goog.prefixes); Cloud = @(ConvertTo-Ranges $cloud.prefixes) }
+    }
+    catch {
+        Write-Log "  (Google's address list is not available: $($_.Exception.Message))"
+        return @{ Own = @(); Cloud = @() }
+    }
+}
+
+# Throws unless the tested yt-dlp connected only to allowed YouTube/Google names (or, when the
+# name was not seen, to Google's own service addresses) and started only ffmpeg/ffprobe.
+# Returns the domains it reached.
+function Assert-NetBehaviour($Net, [string] $BinDir) {
+    $problems = New-Object System.Collections.Generic.List[string]
+    $system = [Environment]::GetFolderPath('System')
+    foreach ($child in @($Net.Children.Values)) {
+        $name = ([string]$child.Name).ToLowerInvariant()
+        $path = [string]$child.Path
+        $tool = $name -in @('ffmpeg.exe', 'ffprobe.exe')
+        $console = $name -eq 'conhost.exe'
+        if ($path) {
+            $ok = ($tool -and $path.StartsWith($BinDir, [StringComparison]::OrdinalIgnoreCase)) -or
+                  ($console -and $path.StartsWith($system, [StringComparison]::OrdinalIgnoreCase))
+            Write-Log "  yt-dlp started $path"
+        }
+        else {
+            # Seen only as it ended: the name is all there is.
+            $ok = $tool -or $console
+            Write-Log "  yt-dlp started $name (it ended before its path could be read)"
+        }
+        if (-not $ok) { $problems.Add("started $(if ($path) { $path } else { "$name (path unreadable)" })") }
+    }
+    $google = $null
+    $domains = New-Object System.Collections.Generic.List[string]
+    foreach ($ip in @($Net.Remote.Keys)) {
+        if ($ip -match '^127\.' -or $ip -eq '::1') { continue }
+        $names = @()
+        if ($Net.Dns.ContainsKey($ip)) { $names = @($Net.Dns[$ip].Keys) }
+        $known = $false
+        foreach ($n in $names) {
+            if ($n -match $AllowedHosts) {
+                $known = $true
+                if (-not $domains.Contains($Matches[2])) { $domains.Add($Matches[2]) }
+            }
+        }
+        if ($known) { continue }
+        if ($ip -notmatch ':') {
+            if (-not $google) { $google = Get-GoogleServiceRanges }
+            $number = ConvertTo-Number $ip
+            if ((Test-InRanges $number $google.Own) -and -not (Test-InRanges $number $google.Cloud)) {
+                Write-Log "  $ip is a Google service address (the name it was reached by was not seen)"
+                continue
+            }
+        }
+        $problems.Add("connected to $ip ($(if ($names.Count) { $names -join ', ' } else { 'no DNS name' }))")
+    }
+    if ($problems.Count -gt 0) { throw "yt-dlp did something unexpected while tested: $($problems -join '; ')" }
+    @($domains | Sort-Object)
+}
+
+function Get-FileHashes([string] $Dir) {
+    $hashes = @{}
+    foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Recurse -File)) {
+        $hashes[$f.FullName.Substring($Dir.Length)] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+    }
+    $hashes
+}
+
+# Endpoint security scans what runs: a file it quarantined is missing afterwards. A file that
+# changed or appeared would be yt-dlp writing into its own folder, which it never does.
+function Assert-FilesIntact($Before, [string] $Dir) {
+    $after = Get-FileHashes $Dir
+    $missing = @($Before.Keys | Where-Object { -not $after.ContainsKey($_) })
+    $changed = @($Before.Keys | Where-Object { $after.ContainsKey($_) -and $after[$_] -ne $Before[$_] })
+    $added = @($after.Keys | Where-Object { -not $Before.ContainsKey($_) })
+    if ($missing.Count -or $changed.Count -or $added.Count) {
+        throw "files changed while yt-dlp was tested (quarantined by endpoint security, or written by yt-dlp): missing [$($missing -join ', ')], changed [$($changed -join ', ')], new [$($added -join ', ')]"
+    }
+    "$($after.Count) files"
+}
+
+# Published vulnerabilities affecting this yt-dlp version (GitHub's advisory database).
+function Get-KnownAdvisories([string] $Version) {
+    $list = Invoke-GitHubApi "advisories?ecosystem=pip&affects=yt-dlp@$Version&per_page=100"
+    @(@($list) | Where-Object { $_ } | ForEach-Object { '{0} ({1})' -f $_.ghsa_id, $_.severity })
+}
+
+function Format-Window([int] $Hours) {
+    if ($Hours % 24 -eq 0) { return "$($Hours / 24) 天" }
+    "$Hours 小時"
 }
 
 # Runs the new yt-dlp the way ProcessSandbox does: PATH is its own folder and System32 only,
@@ -314,10 +545,17 @@ function Invoke-SmokeTest([string] $BinDir, [string] $Version) {
         PYTHONUTF8       = '1'
         TEMP             = $tmp
         TMP              = $tmp
+        # No shell for the tested yt-dlp: Python asks Windows for its version with
+        # `cmd.exe /c "ver"` through ComSpec (seen 2026-12-10 with 2026.12.06), harmless, but a
+        # cmd.exe is also what malicious code starts. Pointed nowhere, that lookup quietly
+        # fails (yt-dlp works the same), and any cmd.exe that still appears was started on
+        # purpose by path, which Assert-NetBehaviour refuses.
+        COMSPEC          = (Join-Path $tmp 'no-shell-in-tests\cmd.exe')
     }
     $common = @('--ignore-config', '--no-plugin-dirs', '--force-ipv4')
+    $script:Net = New-NetWatch
 
-    $reported = (Invoke-Tool $ytDlp @('--version') -Environment $sandbox -TimeoutSec 300).StdOut.Trim()
+    $reported = (Invoke-Tool $ytDlp @('--version') -Environment $sandbox -TimeoutSec 300 -WhileRunning $script:WatchNet).StdOut.Trim()
     if ($reported -ne $Version) { throw "yt-dlp --version says '$reported', expected $Version" }
 
     $small = Get-VideoInfo $ytDlp $sandbox $common $SmallVideo
@@ -342,7 +580,8 @@ function Invoke-SmokeTest([string] $BinDir, [string] $Version) {
                   '--output', (Join-Path $tmp 'smoke.%(ext)s')) + $common +
                 @('--concurrent-fragments', '8', '--continue', '--throttled-rate', '200K',
                   '--', "https://www.youtube.com/watch?v=$SmallVideo")
-    $d = Invoke-Tool $ytDlp $download -Environment $sandbox -TimeoutSec 600 -AllowFailure
+    $d = Invoke-Tool $ytDlp $download -Environment $sandbox -TimeoutSec 600 -WhileRunning $script:WatchNet -AllowFailure
+    Update-DnsNames $script:Net
     Add-Warnings $d.StdErr
     if ($d.ExitCode -ne 0) { throw "downloading $SmallVideo failed: $(Get-Tail $d.StdErr 4)" }
     $file = Join-Path $tmp 'smoke.mp4'
@@ -397,30 +636,64 @@ function Invoke-WeeklyUpdate {
     $stable = @($all | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -match '^\d{4}\.\d{2}\.\d{2}(\.\d+)?$' } |
         Sort-Object { Get-AgeHours $_.published_at })
     if ($stable.Count -eq 0) { throw "no stable yt-dlp release listed" }
-    $newest = $stable[0]
-    $candidate = $stable | Where-Object { (Get-AgeHours $_.published_at) -ge $MinAgeHours } | Select-Object -First 1
-    if (-not $candidate -or [version]$candidate.tag_name -le [version]$pinned.version) {
-        $detail = "yt-dlp $($pinned.version) is current"
-        if ([version]$newest.tag_name -gt [version]$pinned.version) {
-            $detail += "; $($newest.tag_name) is only $([int](Get-AgeHours $newest.published_at)) h old and is left for a later run"
-        }
-        Write-Log $detail
-        Save-State @{ outcome = 'up-to-date'; ytdlp = $pinned.version; detail = $detail }
-        return
-    }
-    $new = $candidate.tag_name
-    $published = ([DateTimeOffset]$candidate.published_at).ToString('yyyy-MM-ddTHH:mm:ssZ')
-    Write-Log "yt-dlp $new (published $published, $([int](Get-AgeHours $candidate.published_at)) h ago) replaces $($pinned.version)"
 
-    # This job ships a new yt-dlp and nothing else. Anything else changed on the branch since
-    # the last release (app code, tests, workflows, other build files) is released by hand,
-    # after the maintainer decides it is ready; only the files below never reach users.
-    $notShipped = '^(\.local-docs/|docs/|README\.md$|build/update-ytdlp\.ps1$|build/ytdlp-update-notes\.zh-TW\.txt$|build/yt-dlp-signing-key\.asc$)'
-    $changed = @(((Invoke-Tool $git @('diff', '--name-only', $lastTag, "origin/$Branch")).StdOut -split "`r?`n") | Where-Object { $_ })
-    $pending = @($changed | Where-Object { $_ -notmatch $notShipped })
-    if ($pending.Count -gt 0) {
-        throw "the branch has changes not released since ${lastTag} ($($pending -join ', ')): release them by hand first; this job only ships a new yt-dlp"
+    # A known vulnerability in what users have now shortens the wait for its fix.
+    $pinnedAdvisories = @(Get-KnownAdvisories ([string]$pinned.version))
+    $window = $VettingHours
+    if ($pinnedAdvisories.Count -gt 0) {
+        Write-Log "the shipped yt-dlp $($pinned.version) has known vulnerabilities: $($pinnedAdvisories -join ', ')"
+        $window = [Math]::Min($window, 24)
     }
+
+    if ($CheckVersion) {
+        $candidate = $stable | Where-Object { $_.tag_name -eq $CheckVersion } | Select-Object -First 1
+        if (-not $candidate) { $candidate = Invoke-GitHubApi "repos/$Upstream/releases/tags/$CheckVersion" }
+    }
+    else {
+        # Vetting: a release qualifies once it has been out $window hours without yt-dlp
+        # replacing it. One pulled or hot-fixed in its first days never does.
+        $candidate = $null
+        for ($i = 0; $i -lt $stable.Count; $i++) {
+            $r = $stable[$i]
+            if ((Get-AgeHours $r.published_at) -lt $window) { continue }
+            if ($i -gt 0 -and (([DateTimeOffset]($stable[$i - 1].published_at)) - ([DateTimeOffset]($r.published_at))).TotalHours -lt $window) { continue }
+            $candidate = $r
+            break
+        }
+        if (-not $candidate -or [version]$candidate.tag_name -le [version]$pinned.version) {
+            $detail = "yt-dlp $($pinned.version) is current"
+            $newest = $stable[0]
+            if ([version]$newest.tag_name -gt [version]$pinned.version) {
+                $detail += "; $($newest.tag_name) ($([int](Get-AgeHours $newest.published_at)) h old) is not vetted yet ($window h without being replaced)"
+            }
+            if ($pinnedAdvisories.Count -gt 0) {
+                throw "the shipped yt-dlp $($pinned.version) has known vulnerabilities ($($pinnedAdvisories -join ', ')) and no vetted newer release exists yet; $detail"
+            }
+            Write-Log $detail
+            Save-State @{ outcome = 'up-to-date'; ytdlp = $pinned.version; detail = $detail }
+            return
+        }
+    }
+    $new = [string]$candidate.tag_name
+    $published = ([DateTimeOffset]$candidate.published_at).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    Write-Log "yt-dlp $new (published $published, $([int](Get-AgeHours $candidate.published_at)) h ago) against the shipped $($pinned.version)"
+
+    if (-not $CheckVersion) {
+        # This job ships a new yt-dlp and nothing else. Anything else changed on the branch
+        # since the last release (app code, tests, workflows, other build files) is released by
+        # hand, once the maintainer decides it is ready; only the files below never reach users.
+        $notShipped = '^(\.local-docs/|docs/|README\.md$|build/update-ytdlp\.ps1$|build/ytdlp-update-notes\.zh-TW\.txt$|build/yt-dlp-signing-key\.asc$)'
+        $changed = @(((Invoke-Tool $git @('diff', '--name-only', $lastTag, "origin/$Branch")).StdOut -split "`r?`n") | Where-Object { $_ })
+        $pending = @($changed | Where-Object { $_ -notmatch $notShipped })
+        if ($pending.Count -gt 0) {
+            throw "the branch has changes not released since ${lastTag} ($($pending -join ', ')): release them by hand first; this job only ships a new yt-dlp"
+        }
+    }
+
+    # 1. No published vulnerability in the candidate.
+    $advisories = @(Get-KnownAdvisories $new)
+    if ($advisories.Count -gt 0) { throw "yt-dlp $new has known vulnerabilities: $($advisories -join ', ')" }
+    Write-Log "no known vulnerabilities in yt-dlp $new (GitHub advisory database)"
 
     # 2. Signed checksums, and the same file GitHub says it holds.
     $assets = @($candidate.assets)
@@ -473,11 +746,18 @@ function Invoke-WeeklyUpdate {
     & (Join-Path $wt 'build\fetch-external-deps.ps1') -OutputDir $deps -ManifestPath $depsPath *>&1 |
         ForEach-Object { Write-Log "  $_" }
 
-    # 4. The new yt-dlp as the app runs it.
+    # 4. The new yt-dlp as the app runs it, under endpoint security, watching what it connects
+    #    to and what it starts.
     Write-Log "smoke test"
-    $smoke = Invoke-SmokeTest (Join-Path $deps 'bin') $new
+    $bin = Join-Path $deps 'bin'
+    $before = Get-FileHashes $bin
+    $smoke = Invoke-SmokeTest $bin $new
     Write-Log "  $smoke"
     foreach ($w in $script:Warnings) { Write-Log "  yt-dlp $w" }
+    $intact = Assert-FilesIntact $before $bin
+    $domains = @(Assert-NetBehaviour $script:Net $bin)
+    if ($domains.Count -eq 0) { throw "no connection of yt-dlp was seen while it parsed and downloaded: the network check did not work" }
+    Write-Log "  connected only to $($domains -join ', '); started nothing but ffmpeg/ffprobe; $intact intact afterwards"
 
     # 5. The test suite.
     Write-Log "dotnet test -c Release"
@@ -490,6 +770,13 @@ function Invoke-WeeklyUpdate {
     if ($t.ExitCode -ne 0 -or $summary.Count -eq 0) { throw "tests failed (exit $($t.ExitCode)): $(Get-Tail $t.StdOut 6)" }
     $passed = 0
     foreach ($s in $summary) { if ($s -match '(Passed|通過):\s+(\d+)') { $passed += [int]$Matches[2] } }
+
+    if ($CheckVersion) {
+        Write-Log "yt-dlp $new passed every check; nothing is committed or pushed (-CheckVersion)"
+        Save-State @{ outcome = 'checked'; ytdlp = $new; detail = "$smoke; connected only to $($domains -join ', ')" }
+        Show-Notification "yt-dlp $new 檢查通過" "簽章、漏洞、防毒、連線、實測與測試都通過了（只檢查，沒有發布）。"
+        return
+    }
 
     # Only the pin may change.
     Invoke-Tool $git @('add', '--', 'build/external-deps.json') -WorkingDirectory $wt | Out-Null
@@ -511,15 +798,25 @@ function Invoke-WeeklyUpdate {
         'Checked before this commit:',
         "- SHA2-256SUMS signed by yt-dlp's release key $SigningKeyFingerprint;",
         "  yt-dlp_win.zip $sha matches it and GitHub's digest.",
+        "- No published vulnerability (GitHub advisory database, pip yt-dlp@$new).",
+        $(if ($window -gt 0) { "- Out $([int](Get-AgeHours $candidate.published_at)) h; not replaced by yt-dlp within $window h." }
+          else { '- Taken without the vetting wait (-VettingHours 0).' }),
         '- fetch-external-deps.ps1: download, SHA-256 and yt-dlp --version.',
         "- Smoke test with the app's arguments and no JavaScript runtime:",
         "  $smoke.",
+        "- While tested it connected only to $($domains -join ', '), started nothing",
+        "  but ffmpeg/ffprobe, and its $intact were intact afterwards.",
         "- dotnet test -c Release: $passed passed.",
         '',
         'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>'
     ) -join "`n"
+    # What the users' release notes say was checked.
+    $checks = @('- 是 yt-dlp 官方發布的檔案（已核對官方的數位簽章）。', '- 沒有已公開的資安漏洞（GitHub 資安通報資料庫）。')
+    if ($window -gt 0) { $checks += "- 已發布滿 $(Format-Window $window)，期間沒有被 yt-dlp 官方撤換。" }
+    $checks += '- 實際解析網址與下載影片都正常；測試期間防毒軟體沒有攔截，連線只到 YouTube 與 Google。'
     $template = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ytdlp-update-notes.zh-TW.txt'), $Utf8)
-    $notes = $template.Replace('{APP_VERSION}', $appVersion).Replace('{NEW_YTDLP}', $new).Replace('{OLD_YTDLP}', [string]$pinned.version)
+    $notes = $template.Replace('{APP_VERSION}', $appVersion).Replace('{NEW_YTDLP}', $new)
+    $notes = $notes.Replace('{OLD_YTDLP}', [string]$pinned.version).Replace('{CHECKS}', ($checks -join "`n"))
     $messageFile = Join-Path $script:Work 'commit.txt'
     $notesFile = Join-Path $script:Work 'tag.txt'
     [IO.File]::WriteAllText($messageFile, $message + "`n", $Utf8)
@@ -642,7 +939,8 @@ $exitCode = 0
 $script:Work = Join-Path $StateDir "work-$runId"
 New-Item -ItemType Directory -Force -Path $script:Work | Out-Null
 try {
-    Write-Log "update-ytdlp $(if ($DryRun) { '(dry run) ' })from $RepoRoot, branch $Branch, min age $MinAgeHours h"
+    Write-Log ("update-ytdlp $(if ($DryRun) { '(dry run) ' })$(if ($CheckVersion) { "(check of $CheckVersion only) " })" +
+        "from $RepoRoot, branch $Branch, vetting $VettingHours h")
     Invoke-WeeklyUpdate
 }
 catch {

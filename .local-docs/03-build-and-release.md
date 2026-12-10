@@ -96,39 +96,82 @@ v1.5.3 the weekly job below does this; do it by hand only when it cannot.
 
 YouTube changes often and yt-dlp follows: from 2024-12 to 2026-12 a stable
 release came every 12 days (median), and a yt-dlp a few weeks old starts failing
-to parse or download. Users only get a new yt-dlp through a YtDlpTool release, so
-`build/update-ytdlp.ps1` cuts one. A Windows Task Scheduler task on the
-maintainer's PC runs it **every Monday at 12:00 (Taipei)**, as the signed-in user
+to parse or download. Old ones are also a security risk: GitHub's advisory database
+lists 12 yt-dlp advisories, 7 of them high-severity in 2026 alone (every version
+before 2026.06.09 has three). Users only get a new yt-dlp through a YtDlpTool
+release, so `build/update-ytdlp.ps1` cuts one. A Windows Task Scheduler task on the
+maintainer's PC runs it **every Tuesday at 12:00 (Taipei)**, as the signed-in user
 (their git credentials push; a run missed while the PC was off happens at the next
 chance).
 
-Why Monday 12:00: yt-dlp publishes mostly 06:00–09:00 Taipei, Tue–Thu or at the
-weekend, and is replaced within 3 days only ~10% of the time. Replayed over the
-43 releases of those two years with the 24 h minimum age below, a Monday-noon run
-took 37 of them, a median 4.3 days after publication, and never one that a hotfix
-replaced within 3 days. A release goes out at the start of the week, while the
-maintainer is around if something is off, and users get it at their next launch.
+**Users only ever update from this repository, after the checks.** The app's one
+update source is `api.github.com/repos/AwesomeBigBoy/YTDownloadTool` (AppHost), and
+it takes a file only with a Sigstore signature from this repo's release.yml on a
+`v*` tag (ExpectedSanRegex). yt-dlp never updates itself: the app never passes
+`-U`, yt-dlp's default is `--no-update` ("Do not check for updates (default)"), and
+`--ignore-config` keeps a config file from changing that. release.yml downloads
+yt-dlp from yt-dlp's release page again, but only with the SHA-256 this job
+approved, so users get the very bytes that were checked.
+
+Why Tuesday 12:00, with 72 h vetting: yt-dlp publishes mostly 06:00–09:00 Taipei,
+Tue–Thu or at the weekend. A release qualifies once it has been out 72 h without
+yt-dlp replacing it (see step 1), so one pulled or hot-fixed in its first days,
+broken or caught being malicious, never ships. Replayed over the 43 releases of
+those two years, a Tuesday-noon run with that rule took 36 of them, a median 6.1
+days after publication (at most 9.3), and by construction never one replaced
+within 3 days. Monday took 34 (median 6.2, max 9.7); a plain 24 h minimum age
+without the "not replaced" condition is faster (Monday: median 4.3 days) but falls
+back to releases that were hot-fixed. A release goes out early in the week, while
+the maintainer is around if something is off, and users get it at their next launch.
 
 What one run does, stopping (and notifying) at the first failure:
 
-1. Takes the newest stable yt-dlp release at least 24 h old (`-MinAgeHours`) that
-   is newer than the pin; otherwise logs "up to date" and stops.
-2. Checks `SHA2-256SUMS` is signed by yt-dlp's release key
+1. Takes the newest stable yt-dlp release that has been out 72 h (`-VettingHours`)
+   without a newer release appearing in that time, if it is newer than the pin;
+   otherwise logs "up to date" and stops. If the shipped yt-dlp has a published
+   vulnerability, the wait drops to 24 h, and the run fails loudly (notification)
+   while no vetted fix exists.
+2. Checks GitHub's advisory database (`/advisories?ecosystem=pip&affects=yt-dlp@<v>`)
+   lists no vulnerability for it.
+3. Checks `SHA2-256SUMS` is signed by yt-dlp's release key
    (`build/yt-dlp-signing-key.asc`, fingerprint pinned in the script; the same key
    at every tag 2024.12.06–2026.12.06) and that its `yt-dlp_win.zip` line equals
    GitHub's digest. A different signing key stops the update: check by hand.
-3. Updates `external-deps.json` in a temporary git worktree of
+4. Updates `external-deps.json` in a temporary git worktree of
    `origin/feat/initial-implementation` (never the working copy), and runs
    `fetch-external-deps.ps1` as release.yml does.
-4. Smoke-tests the new yt-dlp as the app runs it (YtDlpRunner's arguments, PATH
-   without a JS runtime): `jNQXAC9IVRw` and `aqz-KE-bpKQ` parse with video and
-   audio, the latter up to ≥1080p; `jNQXAC9IVRw` downloads in 影片 mode and
-   ffprobe sees video + audio, 15–25 s.
-5. Runs `dotnet test -c Release`.
-6. Commits only `build/external-deps.json`, tags the next patch version with
-   `build/ytdlp-update-notes.zh-TW.txt`, pushes branch and tag `--atomic`, waits
-   for release.yml and checks 11 assets, the manifest's versions, and that the tag
-   is GitHub's latest release.
+5. Smoke-tests the new yt-dlp as the app runs it (YtDlpRunner's arguments, PATH
+   without a JS runtime), under the PC's endpoint security: `jNQXAC9IVRw` and
+   `aqz-KE-bpKQ` parse with video and audio, the latter up to ≥1080p;
+   `jNQXAC9IVRw` downloads in 影片 mode and ffprobe sees video + audio, 15–25 s.
+   While it runs, every 100 ms the script reads which addresses yt-dlp's TCP
+   connections go to (iphlpapi, IPv4 and IPv6) and which programs it starts, and
+   matches the addresses to names through Windows' DNS cache. It may reach only
+   YouTube/Google names (`$AllowedHosts`: youtube.com, googlevideo.com, ytimg.com,
+   ggpht.com, youtu.be, youtube-nocookie.com, youtubei/jnn-pa.googleapis.com,
+   www.google.com; an address whose name was not seen passes only inside Google's
+   own service ranges, goog.json minus cloud.json) and start only ffmpeg/ffprobe
+   (and conhost). No shell is reachable in the test: Python inside yt-dlp asks
+   Windows for its version with `cmd.exe /c "ver"` through ComSpec (caught
+   2026-12-10 with 2026.12.06), harmless but indistinguishable from malice at a
+   glance, so ComSpec points nowhere, that lookup quietly fails (yt-dlp works the
+   same), and any cmd.exe still started is refused. Afterwards every file of the
+   fetched build must still be there, unchanged: a file endpoint security
+   quarantined, or one yt-dlp rewrote, stops it. First run, 2026.12.06: only
+   youtube.com and googlevideo.com, ffmpeg and conhost, 146 files intact. The checks
+   were also fed bad behaviour (example.com, cmd.exe starting ping, a changed and a
+   removed file, yt-dlp 2023.07.05's 10 advisories) and refused each.
+6. Runs `dotnet test -c Release`.
+7. Commits only `build/external-deps.json`, tags the next patch version with
+   `build/ytdlp-update-notes.zh-TW.txt` (the users' notes list the checks passed),
+   pushes branch and tag `--atomic`, waits for release.yml and checks 11 assets,
+   the manifest's versions, and that the tag is GitHub's latest release.
+
+What these checks cannot see: code in a release that waits (for a date, a later
+run, a particular video) before doing harm, or that exfiltrates through an allowed
+Google host. The 72 h vetting, the advisory database and yt-dlp's own signing key
+are what stand against that; the smoke test runs on the maintainer's PC, which
+holds the push credentials.
 
 Logs: `%LOCALAPPDATA%\YtDlpToolMaintenance\logs` (one per run, plus the test
 output), outcome in `last-run.json` there; a Windows notification on a release or
@@ -144,9 +187,9 @@ the previous tag has no release (a failed release.yml must be sorted out first).
   along. Without this, a half-finished change pushed on a Thursday would reach every
   user on Monday.
 - **Upstream is trusted only as far as it is verified:** yt-dlp's signing key
-  (pinned) over the checksums, GitHub's digest, then a run of the binary. The 24 h
-  minimum age also gives the community a day to notice a bad release. API data is
-  taken only in yt-dlp's tag shape (`2026.12.06`, or `2026.12.06.1` for a hotfix) and with download
+  (pinned) over the checksums, GitHub's digest, the advisory database, 72 h of
+  vetting, then a watched run of the binary (steps 1–5). API data is taken only in
+  yt-dlp's tag shape (`2026.12.06`, or `2026.12.06.1` for a hotfix) and with download
   addresses exactly `https://github.com/yt-dlp/yt-dlp/releases/download/<tag>/<file>`.
 - **No secrets of its own.** git pushes with the signed-in user's credential
   manager, set never to prompt; the script reads, stores and logs no token. Logs
@@ -167,10 +210,12 @@ the previous tag has no release (a failed release.yml must be sorted out first).
 ```powershell
 # Everything but commit/tag/push:
 powershell -NoProfile -File build\update-ytdlp.ps1 -DryRun
-# Now, outside the schedule (e.g. YouTube broke mid-week and yt-dlp has a fix):
-powershell -NoProfile -File build\update-ytdlp.ps1 -MinAgeHours 0
+# Every check on one yt-dlp version, whatever is pinned; never commits:
+powershell -NoProfile -File build\update-ytdlp.ps1 -CheckVersion 2026.12.06
+# Now, outside the schedule, without the 72 h wait (all other checks still run):
+powershell -NoProfile -File build\update-ytdlp.ps1 -VettingHours 0
 # (Re)register / remove the task:
-powershell -NoProfile -File build\update-ytdlp.ps1 -RegisterTask [-Day Monday -At 12:00]
+powershell -NoProfile -File build\update-ytdlp.ps1 -RegisterTask [-Day Tuesday -At 12:00]
 powershell -NoProfile -File build\update-ytdlp.ps1 -UnregisterTask
 ```
 
