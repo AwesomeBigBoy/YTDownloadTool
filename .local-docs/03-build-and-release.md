@@ -228,9 +228,38 @@ the previous tag has no release (a failed release.yml must be sorted out first).
   are allowed", 2026.12.06 `--help`), and the app ships no JavaScript runtime that
   could run such code. Revisit both if a runtime is ever bundled.
 - **Known limits:** automated commits bypass the branch's pull-request and
-  signed-commit rules exactly like manual ones (same account); release.yml uses
-  actions by tag (`@v4`, `@v3`), not by commit SHA, so a hijacked action tag would
-  run with `id-token: write` (our Sigstore identity).
+  signed-commit rules exactly like manual ones (same account). The actions in
+  release.yml and pr-check.yml are pinned to full commit SHAs, the version in a
+  comment (since 2026-12-10; before, to `@v4`/`@v3` tags, which whoever controls an
+  action's repository can move), so the code that runs with `id-token: write` (our
+  Sigstore identity) and `contents: write` changes only through a commit here.
+  The first pins are what the tags pointed to that day: checkout v4.4.0,
+  setup-dotnet v4.3.1, cosign-installer v3.9.1 (its `v3` tag had stayed there
+  although v3.10.1 is out; it installs cosign v2.5.2). Nothing bumps them,
+  security fixes included: `.github/dependabot.yml` is not in the repository (see
+  CI / PR checks) and the weekly job moves only yt-dlp. To bump one by hand:
+  1. Pick the release on the action's own repository (`actions/checkout`,
+     `actions/setup-dotnet`, `sigstore/cosign-installer`; never a fork, or a SHA
+     found anywhere else) and read the change:
+     `https://github.com/<repo>/compare/<old SHA>...<tag>`. Stay within the major
+     unless upgrading on purpose: a new cosign-installer major installs a new
+     cosign, whose bundles the app must still verify.
+  2. Resolve the tag to its commit; an annotated tag (cosign-installer uses them)
+     takes a second hop:
+     ```powershell
+     $repo = 'sigstore/cosign-installer'; $tag = 'v3.9.1'
+     $o = (Invoke-RestMethod "https://api.github.com/repos/$repo/git/ref/tags/$tag").object
+     if ($o.type -eq 'tag') { $o = (Invoke-RestMethod "https://api.github.com/repos/$repo/git/tags/$($o.sha)").object }
+     $o.sha
+     ```
+     Cross-check over git: `git ls-remote https://github.com/$repo "refs/tags/$tag*"`.
+     For an annotated tag the commit is the `^{}` line, which git leaves out
+     without the `*`.
+  3. Write `uses: <repo>@<SHA> # <tag>` on every line that uses that action, in
+     both workflows.
+  4. A workflow change is released by hand: until then the weekly job stops
+     ("changes not released since …"), and that release is the first run of the
+     new pin.
 
 ```powershell
 # Everything but commit/tag/push:
@@ -313,8 +342,9 @@ can also be sticky due to immutable-release residual state; if `gh release uploa
 ## CI / PR checks
 
 `.github/workflows/pr-check.yml` runs build + tests on every PR.
-`.github/workflows/codeql.yml` runs CodeQL on push to main and weekly.
-`.github/dependabot.yml` opens dep-update PRs weekly (Monday 09:00 Asia/Taipei).
+`.github/workflows/codeql.yml` and `.github/dependabot.yml` exist only in the
+maintainer's working copy (never committed), so neither runs: no CodeQL scans, no
+Dependabot PRs, and nothing bumps the actions' SHA pins (see Known limits above).
 
 ## What can break in the workflow
 
