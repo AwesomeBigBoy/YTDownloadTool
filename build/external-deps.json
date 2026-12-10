@@ -1,10 +1,10 @@
 {
   "yt-dlp": {
-    "version": "2026.10.26",
+    "version": "2026.12.06",
     "_comment_v1.5.0": "v1.5.0+ ships upstream's OFFICIAL Windows onedir build (yt-dlp_win.zip) byte-for-byte, fetched and SHA-256-verified by build/fetch-external-deps.ps1, and delivered to existing installs as bin/yt-dlp-pkg.zip (the official zip already has yt-dlp.exe + _internal/ at its root, which is exactly what src/YtDlpTool.Process/YtDlpLayout.cs expands). v1.3.0-v1.4.0 built a patched yt-dlp.exe from source instead; endpoint security (an endpoint-protection agent's behaviour monitoring) held that unknown, unsigned binary ~27s per launch and then refused it with 'Access denied', while the official build ran in under a second on the same machine. The AllowUntrustedCertificates workaround that the patch carried is now a yt-dlp plugin: src/YtDlpTool.Process/Plugins/ytdlptool_tls_relax.py. Do not go back to building yt-dlp yourself.",
     "_comment_version": "`version` MUST equal what `yt-dlp --version` prints: UpdateChecker compares the two, so any drift produces a permanent 'update available' prompt. fetch-external-deps.ps1 enforces this.",
-    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.10.26/yt-dlp_win.zip",
-    "sha256": "fd51b212cf8380c7a52ee08c0d6be7f3c59b2f2c832eaf7b45acfae6eab57419"
+    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_win.zip",
+    "sha256": "f5b1b60670e58b85079603c2c86e4a55ca71f50247061322ed7eec193dd65ea5"
   },
   "ffmpeg": {
     "version": "8.1.1-essentials_build",
