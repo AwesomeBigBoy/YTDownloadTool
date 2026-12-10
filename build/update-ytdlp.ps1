@@ -31,12 +31,17 @@
     Log: %LOCALAPPDATA%\YtDlpToolMaintenance\logs, the outcome in last-run.json beside it, and
     a Windows notification when a release is published or something fails.
 
+    Security: it ships only the yt-dlp pin (any other change waiting on the branch stops it);
+    takes upstream data only in yt-dlp's tag and download-address shapes; holds no token (git
+    pushes with the signed-in user's credential manager, never prompting); and runs as a
+    plain, visible, unelevated PowerShell under the existing execution policy.
+
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File build\update-ytdlp.ps1 -DryRun
+    powershell -NoProfile -File build\update-ytdlp.ps1 -DryRun
     Every check, then shows the commit and the tag it would push; pushes nothing.
 
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File build\update-ytdlp.ps1 -RegisterTask
+    powershell -NoProfile -File build\update-ytdlp.ps1 -RegisterTask
     Runs this script every Monday at 12:00 as the current user (Task Scheduler).
 #>
 [CmdletBinding(DefaultParameterSetName = 'Run')]
@@ -386,8 +391,11 @@ function Invoke-WeeklyUpdate {
     Write-Log "pinned yt-dlp $($pinned.version); last release $lastTag"
 
     # Ten is plenty at a weekly pace, and keeps the answer small for Windows PowerShell's JSON.
+    # What the API says ends up in a public commit, a tag and a download: only yt-dlp's own
+    # tag shape (2026.12.06, or 2026.12.06.1 for a hotfix) is taken.
     $all = Invoke-GitHubApi "repos/$Upstream/releases?per_page=10"
-    $stable = @($all | Where-Object { -not $_.draft -and -not $_.prerelease } | Sort-Object { Get-AgeHours $_.published_at })
+    $stable = @($all | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -match '^\d{4}\.\d{2}\.\d{2}(\.\d+)?$' } |
+        Sort-Object { Get-AgeHours $_.published_at })
     if ($stable.Count -eq 0) { throw "no stable yt-dlp release listed" }
     $newest = $stable[0]
     $candidate = $stable | Where-Object { (Get-AgeHours $_.published_at) -ge $MinAgeHours } | Select-Object -First 1
@@ -404,12 +412,27 @@ function Invoke-WeeklyUpdate {
     $published = ([DateTimeOffset]$candidate.published_at).ToString('yyyy-MM-ddTHH:mm:ssZ')
     Write-Log "yt-dlp $new (published $published, $([int](Get-AgeHours $candidate.published_at)) h ago) replaces $($pinned.version)"
 
+    # This job ships a new yt-dlp and nothing else. Anything else changed on the branch since
+    # the last release (app code, tests, workflows, other build files) is released by hand,
+    # after the maintainer decides it is ready; only the files below never reach users.
+    $notShipped = '^(\.local-docs/|docs/|README\.md$|build/update-ytdlp\.ps1$|build/ytdlp-update-notes\.zh-TW\.txt$|build/yt-dlp-signing-key\.asc$)'
+    $changed = @(((Invoke-Tool $git @('diff', '--name-only', $lastTag, "origin/$Branch")).StdOut -split "`r?`n") | Where-Object { $_ })
+    $pending = @($changed | Where-Object { $_ -notmatch $notShipped })
+    if ($pending.Count -gt 0) {
+        throw "the branch has changes not released since ${lastTag} ($($pending -join ', ')): release them by hand first; this job only ships a new yt-dlp"
+    }
+
     # 2. Signed checksums, and the same file GitHub says it holds.
     $assets = @($candidate.assets)
     $zipAsset = $assets | Where-Object { $_.name -eq 'yt-dlp_win.zip' } | Select-Object -First 1
     $sumsAsset = $assets | Where-Object { $_.name -eq 'SHA2-256SUMS' } | Select-Object -First 1
     $sigAsset = $assets | Where-Object { $_.name -eq 'SHA2-256SUMS.sig' } | Select-Object -First 1
     if (-not ($zipAsset -and $sumsAsset -and $sigAsset)) { throw "yt-dlp $new lacks yt-dlp_win.zip, SHA2-256SUMS or SHA2-256SUMS.sig" }
+    # Downloads only from yt-dlp's own release page; the zip's address goes into the pin.
+    $base = "https://github.com/$Upstream/releases/download/$new/"
+    foreach ($a in @($zipAsset, $sumsAsset, $sigAsset)) {
+        if ([string]$a.browser_download_url -cne $base + $a.name) { throw "unexpected download address for $($a.name): $($a.browser_download_url)" }
+    }
     $sums = Join-Path $script:Work 'SHA2-256SUMS'
     Save-File $sumsAsset.browser_download_url $sums
     Save-File $sigAsset.browser_download_url "$sums.sig"
@@ -561,9 +584,20 @@ function Invoke-WeeklyUpdate {
 }
 
 function Register-WeeklyTask {
+    # No -ExecutionPolicy Bypass and no hidden window: a hidden PowerShell that bypasses the
+    # policy is what endpoint security looks for in malware. The task runs minimized, in view,
+    # under the policy as it stands, which therefore has to allow local scripts.
+    $policy = 'Restricted'   # Windows' default when no scope sets one
+    foreach ($scope in 'MachinePolicy', 'UserPolicy', 'CurrentUser', 'LocalMachine') {
+        $p = [string](Get-ExecutionPolicy -Scope $scope)
+        if ($p -ne 'Undefined') { $policy = $p; break }
+    }
+    if ($policy -notin @('RemoteSigned', 'Unrestricted', 'Bypass')) {
+        throw "The PowerShell execution policy here is $policy, which would stop the task. Allowing local scripts for your account (Set-ExecutionPolicy -Scope CurrentUser RemoteSigned) is a decision for you or whoever manages this PC."
+    }
     $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $action = New-ScheduledTaskAction -Execute $powershell -WorkingDirectory $RepoRoot `
-        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
+        -Argument "-NoProfile -NonInteractive -WindowStyle Minimized -File `"$PSCommandPath`""
     $time = [datetime]::ParseExact($At.PadLeft(5, '0'), 'HH:mm', [Globalization.CultureInfo]::InvariantCulture)
     $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Day -At $time
     # StartWhenAvailable: a run missed while the PC was off happens at the next chance.

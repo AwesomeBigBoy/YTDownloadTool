@@ -135,14 +135,43 @@ output), outcome in `last-run.json` there; a Windows notification on a release o
 a failure, none when there was nothing to do. A run also refuses to go on while
 the previous tag has no release (a failed release.yml must be sorted out first).
 
+**Security rules** (the job publishes to every install without a person in the loop):
+
+- **It ships the yt-dlp pin and nothing else.** If anything else changed on the
+  branch since the last tag (app code, tests, workflows, other build files), it
+  stops and notifies: app changes go out in a release the maintainer cuts by hand.
+  Only `.local-docs/`, `docs/`, `README.md` and the job's own three files may ride
+  along. Without this, a half-finished change pushed on a Thursday would reach every
+  user on Monday.
+- **Upstream is trusted only as far as it is verified:** yt-dlp's signing key
+  (pinned) over the checksums, GitHub's digest, then a run of the binary. The 24 h
+  minimum age also gives the community a day to notice a bad release. API data is
+  taken only in yt-dlp's tag shape (`2026.12.06`, or `2026.12.06.1` for a hotfix) and with download
+  addresses exactly `https://github.com/yt-dlp/yt-dlp/releases/download/<tag>/<file>`.
+- **No secrets of its own.** git pushes with the signed-in user's credential
+  manager, set never to prompt; the script reads, stores and logs no token. Logs
+  stay in the user's profile. The public commit and tag text is a template plus
+  versions and check results, scanned once against the sanitize rules.
+- **Runs in plain sight:** an unelevated, minimized PowerShell under the existing
+  execution policy. `-RegisterTask` refuses where that policy would block local
+  scripts instead of adding `-ExecutionPolicy Bypass`, and never hides the window:
+  a hidden PowerShell that bypasses the policy is what endpoint security hunts for.
+- **yt-dlp itself fetches no code at run time** ("By default, no remote components
+  are allowed", 2026.12.06 `--help`), and the app ships no JavaScript runtime that
+  could run such code. Revisit both if a runtime is ever bundled.
+- **Known limits:** automated commits bypass the branch's pull-request and
+  signed-commit rules exactly like manual ones (same account); release.yml uses
+  actions by tag (`@v4`, `@v3`), not by commit SHA, so a hijacked action tag would
+  run with `id-token: write` (our Sigstore identity).
+
 ```powershell
 # Everything but commit/tag/push:
-powershell -NoProfile -ExecutionPolicy Bypass -File build\update-ytdlp.ps1 -DryRun
+powershell -NoProfile -File build\update-ytdlp.ps1 -DryRun
 # Now, outside the schedule (e.g. YouTube broke mid-week and yt-dlp has a fix):
-powershell -NoProfile -ExecutionPolicy Bypass -File build\update-ytdlp.ps1 -MinAgeHours 0
+powershell -NoProfile -File build\update-ytdlp.ps1 -MinAgeHours 0
 # (Re)register / remove the task:
-powershell -NoProfile -ExecutionPolicy Bypass -File build\update-ytdlp.ps1 -RegisterTask [-Day Monday -At 12:00]
-powershell -NoProfile -ExecutionPolicy Bypass -File build\update-ytdlp.ps1 -UnregisterTask
+powershell -NoProfile -File build\update-ytdlp.ps1 -RegisterTask [-Day Monday -At 12:00]
+powershell -NoProfile -File build\update-ytdlp.ps1 -UnregisterTask
 ```
 
 After an automated release the local branch is behind origin: `git pull` before
