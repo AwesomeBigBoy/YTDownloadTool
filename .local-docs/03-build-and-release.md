@@ -89,7 +89,66 @@ loudly rather than silently shipping a different binary.
 
 **Bumping yt-dlp** is a two-field edit: set `version`/`url` to the new tag and
 copy the `yt-dlp_win.zip` line from that release's `SHA2-256SUMS` into `sha256`.
-Nothing else changes — the zip is shipped as-is (design commitment #13).
+Nothing else changes — the zip is shipped as-is (design commitment #13). Since
+v1.5.3 the weekly job below does this; do it by hand only when it cannot.
+
+### Weekly yt-dlp update (automated, since v1.5.3)
+
+YouTube changes often and yt-dlp follows: from 2024-12 to 2026-12 a stable
+release came every 12 days (median), and a yt-dlp a few weeks old starts failing
+to parse or download. Users only get a new yt-dlp through a YtDlpTool release, so
+`build/update-ytdlp.ps1` cuts one. A Windows Task Scheduler task on the
+maintainer's PC runs it **every Monday at 12:00 (Taipei)**, as the signed-in user
+(their git credentials push; a run missed while the PC was off happens at the next
+chance).
+
+Why Monday 12:00: yt-dlp publishes mostly 06:00–09:00 Taipei, Tue–Thu or at the
+weekend, and is replaced within 3 days only ~10% of the time. Replayed over the
+43 releases of those two years with the 24 h minimum age below, a Monday-noon run
+took 37 of them, a median 4.3 days after publication, and never one that a hotfix
+replaced within 3 days. A release goes out at the start of the week, while the
+maintainer is around if something is off, and users get it at their next launch.
+
+What one run does, stopping (and notifying) at the first failure:
+
+1. Takes the newest stable yt-dlp release at least 24 h old (`-MinAgeHours`) that
+   is newer than the pin; otherwise logs "up to date" and stops.
+2. Checks `SHA2-256SUMS` is signed by yt-dlp's release key
+   (`build/yt-dlp-signing-key.asc`, fingerprint pinned in the script; the same key
+   at every tag 2024.12.06–2026.12.06) and that its `yt-dlp_win.zip` line equals
+   GitHub's digest. A different signing key stops the update: check by hand.
+3. Updates `external-deps.json` in a temporary git worktree of
+   `origin/feat/initial-implementation` (never the working copy), and runs
+   `fetch-external-deps.ps1` as release.yml does.
+4. Smoke-tests the new yt-dlp as the app runs it (YtDlpRunner's arguments, PATH
+   without a JS runtime): `jNQXAC9IVRw` and `aqz-KE-bpKQ` parse with video and
+   audio, the latter up to ≥1080p; `jNQXAC9IVRw` downloads in 影片 mode and
+   ffprobe sees video + audio, 15–25 s.
+5. Runs `dotnet test -c Release`.
+6. Commits only `build/external-deps.json`, tags the next patch version with
+   `build/ytdlp-update-notes.zh-TW.txt`, pushes branch and tag `--atomic`, waits
+   for release.yml and checks 11 assets, the manifest's versions, and that the tag
+   is GitHub's latest release.
+
+Logs: `%LOCALAPPDATA%\YtDlpToolMaintenance\logs` (one per run, plus the test
+output), outcome in `last-run.json` there; a Windows notification on a release or
+a failure, none when there was nothing to do. A run also refuses to go on while
+the previous tag has no release (a failed release.yml must be sorted out first).
+
+```powershell
+# Everything but commit/tag/push:
+powershell -NoProfile -ExecutionPolicy Bypass -File build\update-ytdlp.ps1 -DryRun
+# Now, outside the schedule (e.g. YouTube broke mid-week and yt-dlp has a fix):
+powershell -NoProfile -ExecutionPolicy Bypass -File build\update-ytdlp.ps1 -MinAgeHours 0
+# (Re)register / remove the task:
+powershell -NoProfile -ExecutionPolicy Bypass -File build\update-ytdlp.ps1 -RegisterTask [-Day Monday -At 12:00]
+powershell -NoProfile -ExecutionPolicy Bypass -File build\update-ytdlp.ps1 -UnregisterTask
+```
+
+After an automated release the local branch is behind origin: `git pull` before
+committing. The task runs the script from the working copy, so moving the repo
+means registering it again. Every release also re-ships YtDlpTool.exe (the tag is
+its version), so users download ~78 MB + ~24 MB per update.
 
 ## Release artifacts (what ends up on GitHub)
 
